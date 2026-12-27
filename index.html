@@ -670,6 +670,7 @@ body{-webkit-tap-highlight-color:transparent;min-height:100vh}
     <div class="field" id="couponWrap"><label>可用优惠</label>
       <div id="couponList" class="coupons"></div>
     </div>
+    <p class="hint" id="couponNote" style="margin-top:-6px"></p>
     <div class="field"><label>优惠码（选填）</label>
       <div style="display:flex;gap:8px">
         <input id="fCode" type="text" placeholder="输入优惠码" style="flex:1">
@@ -1562,7 +1563,7 @@ const DEFAULT_SETTINGS = {
     '定稿交付 WAV / MP3'
   ],
   discounts: [
-    { id:'d1', name:'新客首单立减 10 元', type:'amount',  value:10, min:0,   code:'',      active:false },
+    { id:'d1', name:'新客首单立减 10 元', type:'amount',  value:10, min:0,   code:'',      active:false, firstOnly:true },
     { id:'d2', name:'满 200 减 30 元',    type:'amount',  value:30, min:200, code:'',      active:false },
     { id:'d3', name:'老客回馈 9 折',      type:'percent', value:10, min:0,   code:'QC90',  active:false }
   ],
@@ -1593,7 +1594,8 @@ const S = {
   atab: 'orders',
   lastOrder: null,
   cfg: null,
-  admin: null
+  admin: null,
+  newbie: { phone: '', state: 'unknown', count: 0 }
 };
 
 const LS = {
@@ -1626,11 +1628,54 @@ function applyRoute() {
 function pickedItems() {
   return S.services.filter(s => S.picked.has(s.id));
 }
+/* 新客首单优惠：老客自动隐藏 */
+function dFirstOnly(d) { return d && d.firstOnly !== undefined ? !!d.firstOnly : /新客|首单|首购|新人/.test(String(d.name || '')); }
+function isReturning() { return !!(S.newbie && S.newbie.state === 'returning'); }
+function newbieHiddenCount() { return (S.settings.discounts || []).filter(d => d.active && dFirstOnly(d)).length; }
+function discPool() {
+  return (S.settings.discounts || []).filter(d => d.active && !(dFirstOnly(d) && isReturning()));
+}
+let newbieTimer = null;
+async function checkNewbie(phone, force) {
+  const p = String(phone || '').trim();
+  if (!/^1[3-9]\d{9}$/.test(p)) {
+    S.newbie = { phone: '', state: 'unknown', count: 0 };
+    renderCoupons(); updateTotals(); return;
+  }
+  if (!force && S.newbie && S.newbie.phone === p && S.newbie.state !== 'checking') return;
+  S.newbie = { phone: p, state: 'checking', count: 0 };
+  try {
+    const rows = await DB.queryOrders('', p);
+    const n = (rows || []).length;
+    S.newbie = { phone: p, state: n > 0 ? 'returning' : 'new', count: n };
+  } catch (e) {
+    S.newbie = { phone: p, state: 'unknown', count: 0 };
+  }
+  if (isReturning()) {
+    const cur = (S.settings.discounts || []).find(d => d.id === S.chosenId);
+    if (cur && dFirstOnly(cur)) {
+      S.chosenId = null;
+      if (force) toast('该手机号已有下单记录，新客立减不适用于本单', 'err', 3200);
+    }
+  }
+  renderCoupons(); updateTotals();
+}
+function watchPhoneNewbie() {
+  const el = $('#fPhone'); if (!el) return;
+  el.addEventListener('input', () => {
+    clearTimeout(newbieTimer);
+    const v = el.value.trim();
+    if (!/^1[3-9]\d{9}$/.test(v)) { S.newbie = { phone: '', state: 'unknown', count: 0 }; renderCoupons(); updateTotals(); return; }
+    newbieTimer = setTimeout(() => checkNewbie(v), 500);
+  });
+  el.addEventListener('blur', () => checkNewbie(el.value.trim()));
+}
+
 function calcFor(picked, prefer, rush) {
   const items = S.services.filter(s => picked.has(s.id));
   const sub = items.reduce((a, s2) => a + Number(s2.price || 0), 0);
   let disc = 0, used = null;
-  const list = (S.settings.discounts || []).filter(d => d.active);
+  const list = discPool();
   const pid = typeof prefer === 'string' ? prefer : (prefer && prefer.id);
   if (pid) {
     const d = list.find(x => x.id === pid);
@@ -1787,7 +1832,7 @@ function couponHTML(d, t, chosenId) {
   const cond = (Number(d.min || 0) > 0 ? '满 ' + money(d.min) + ' 可用' : '无门槛')
     + (d.code ? ' · 优惠码 ' + esc(d.code) : ' · 自动生效');
   return `<div class="cp ${d.code ? 'code' : ''} ${isChosen ? 'on' : ''} ${reach ? 'pick' : 'off'}" data-id="${esc(d.id)}">
-    <div><div class="nm">${esc(d.name)}${isChosen ? '<span class="okmark">已选择</span>' : ''}${reach ? '' : ' <span class="okmark" style="color:var(--warn);border-color:rgba(255,183,77,.45)">未达门槛</span>'}</div>
+    <div><div class="nm">${esc(d.name)}${dFirstOnly(d) ? '<span class="okmark" style="color:#ffd479;border-color:rgba(255,212,121,.45)">新客专享</span>' : ''}${isChosen ? '<span class="okmark">已选择</span>' : ''}${reach ? '' : ' <span class="okmark" style="color:var(--warn);border-color:rgba(255,183,77,.45)">未达门槛</span>'}</div>
       <div class="cond">${cond}</div></div>
     <span class="val">${couponValue(d)}</span>
   </div>`;
@@ -1795,7 +1840,7 @@ function couponHTML(d, t, chosenId) {
 
 function renderCouponList(box, t, chosenId, onPick) {
   if (!box) return;
-  const list = (S.settings.discounts || []).filter(d => d.active);
+  const list = discPool();
   if (!list.length) { box.innerHTML = '<div class="coupon-none">当前没有可用优惠</div>'; return; }
   box.innerHTML = `
     <div class="cp auto ${chosenId ? '' : 'on'}" data-id="">
@@ -1818,7 +1863,14 @@ function renderCouponList(box, t, chosenId, onPick) {
 function renderCoupons() {
   const box = $('#couponList');
   if (!box) return;
-  const list = (S.settings.discounts || []).filter(d => d.active);
+  const note = $('#couponNote');
+  if (note) {
+    if (isReturning() && newbieHiddenCount()) note.innerHTML = `<span style="color:var(--warn)">新客立减仅限首单</span>：手机号 ${esc(S.newbie.phone)} 已有 ${S.newbie.count} 笔下单记录，本单自动隐藏新客优惠。`;
+    else if (S.newbie && S.newbie.state === 'new') note.innerHTML = `<span style="color:var(--ok)">新客首单</span>：本单可使用新客立减优惠。`;
+    else if (S.newbie && S.newbie.state === 'checking') note.textContent = '正在核对该手机号是否首单…';
+    else note.innerHTML = '';
+  }
+  const list = discPool();
   const wrap = $('#couponWrap');
   if (wrap) wrap.classList.toggle('hide', !list.length);
   if (!list.length) { box.innerHTML = ''; return; }
@@ -1834,6 +1886,7 @@ function applyCode(code) {
   if (!code) return toast('请输入优惠码', 'err');
   const d = (S.settings.discounts || []).find(x => x.active && x.code && String(x.code).toUpperCase() === code);
   if (!d) { S.chosenId = null; updateTotals(); return toast('优惠码无效或已停用', 'err'); }
+  if (dFirstOnly(d) && isReturning()) return toast('该优惠码仅限新客首单使用', 'err');
   const sub = pickedItems().reduce((a, s2) => a + Number(s2.price || 0), 0);
   if (sub < Number(d.min || 0)) return toast('未达到使用门槛（满 ' + money(d.min) + '）', 'err');
   S.chosenId = d.id; updateTotals(); toast('已应用：' + d.name, 'ok');
@@ -2308,7 +2361,7 @@ function clearFile() {
 let submitting = false;
 async function submitOrder() {
   if (submitting) return;
-  const t = calcTotals();
+  let t = calcTotals();
   const nick = $('#fNick').value.trim();
   const phone = $('#fPhone').value.trim();
   const wechat = $('#fWechat').value.trim();
@@ -2317,9 +2370,14 @@ async function submitOrder() {
 
   if (!nick) return toast('请填写昵称', 'err');
   if (!/^1[3-9]\d{9}$/.test(phone)) return toast('手机号格式不正确', 'err');
+  // 新客首单：老客不出新客立减，按普通价格重算
+  if (!S.newbie || S.newbie.phone !== phone || S.newbie.state === 'unknown' || S.newbie.state === 'checking') {
+    await checkNewbie(phone, true);
+  }
   if (!wechat) return toast('请填写微信号，方便交付沟通', 'err');
   if (!song) return toast('请填写歌曲名称', 'err');
   if (!t.items.length) return toast('请至少选择一个服务项目', 'err');
+  t = calcTotals();
   if (!S.files.length && !note) return toast('请上传干声文件（或在备注里填写网盘链接）', 'err');
   if (!$('#fAgree').checked) return toast('请先阅读并同意制作规则', 'err');
 
@@ -4155,7 +4213,7 @@ function renderDiscounts() {
   $('#atab-discount').innerHTML = `
     <div class="card">
       <div class="card-h"><h3>优惠规则</h3><small>前端实时生效</small></div>
-      <p class="hint" style="margin-bottom:10px">优惠类型：<b>满减</b>（固定减多少钱，可设门槛）、<b>折扣</b>（按比例减，填 10 表示 9 折，即减 10%）。留空优惠码 = 自动匹配；填了优惠码 = 用户手动输入才生效。多个自动优惠取最优一个，不叠加。</p>
+      <p class="hint" style="margin-bottom:10px">优惠类型：<b>满减</b>（固定减多少钱，可设门槛）、<b>折扣</b>（按比例减，填 10 表示 9 折，即减 10%）。留空优惠码 = 自动匹配；填了优惠码 = 用户手动输入才生效。多个自动优惠取最优一个，不叠加。<br><b>「仅新客首单」</b>勾选后：用户填的手机号在系统里没有任何历史订单时才会出现；一旦下过单（含待审核、已驳回），该优惠自动隐藏，前台不再展示，也不能再用优惠码套用。</p>
       <div id="discList">
         ${ds.length ? ds.map((d, i) => `
           <div class="card soft" style="padding:12px;margin-bottom:9px" data-drow="${i}">
@@ -4169,8 +4227,9 @@ function renderDiscounts() {
               <div class="field" style="margin:0"><label>门槛金额（0=无门槛）</label><input type="number" data-d="min" value="${Number(d.min || 0)}" min="0"></div>
               <div class="field" style="margin:0"><label>优惠码（空=自动）</label><input type="text" data-d="code" value="${esc(d.code || '')}" placeholder="如 QC90"></div>
             </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
               <label class="chk-line" style="margin:0"><input type="checkbox" data-d="active" ${d.active ? 'checked' : ''}><span>启用</span></label>
+              <label class="chk-line" style="margin:0"><input type="checkbox" data-d="first" ${dFirstOnly(d) ? 'checked' : ''}><span>仅新客首单</span></label>
               <button class="btn ghost sm" data-act="delDiscount" data-i="${i}" type="button">删除</button>
             </div>
           </div>`).join('') : '<div class="empty">暂无优惠规则</div>'}
@@ -4463,6 +4522,7 @@ function bindEvents() {
   });
   $('#btnCode').addEventListener('click', () => applyCode($('#fCode').value.trim().toUpperCase()));
 
+  watchPhoneNewbie();
   // 加急 / 提交
   $('#fRush').addEventListener('change', e => { S.rush = e.target.checked; updateTotals(); });
   $('#btnSubmit').addEventListener('click', submitOrder);
@@ -4993,7 +5053,7 @@ function bindEvents() {
         } catch (e) { toast('合并失败：' + e.message, 'err'); }
         btn.disabled = false; btn.textContent = old;
       } else if (act === 'addDiscount') {
-        S.settings.discounts = (S.settings.discounts || []).concat([{ id: 'd' + Date.now(), name: '新优惠', type: 'amount', value: 10, min: 0, code: '', active: true }]);
+        S.settings.discounts = (S.settings.discounts || []).concat([{ id: 'd' + Date.now(), name: '新优惠', type: 'amount', value: 10, min: 0, code: '', active: true, firstOnly: false }]);
         renderDiscounts();
       } else if (act === 'delDiscount') {
         S.settings.discounts.splice(Number(btn.dataset.i), 1); renderDiscounts();
@@ -5006,7 +5066,8 @@ function bindEvents() {
           value: Number($('[data-d="value"]', r).value) || 0,
           min: Number($('[data-d="min"]', r).value) || 0,
           code: $('[data-d="code"]', r).value.trim().toUpperCase(),
-          active: $('[data-d="active"]', r).checked
+          active: $('[data-d="active"]', r).checked,
+          firstOnly: $('[data-d="first"]', r).checked
         }));
         const st = Object.assign({}, S.settings, { discounts: list });
         await DB.saveSettings(st); toast('优惠已保存，前台已展示', 'ok'); renderCoupons(); updateTotals(); renderDiscounts();
