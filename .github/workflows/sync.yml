@@ -21,13 +21,15 @@ jobs:
       - name: 拉取下单页
         run: |
           curl -fsSL https://qianchen-audio.surge.sh/ -o index.html
-          ls -l index.html
+          mkdir -p qianchen-audio
+          cp index.html qianchen-audio/index.html
+          ls -l index.html qianchen-audio/index.html
       - name: 回写仓库
         run: |
           git config user.name "qianchen-deploy"
           git config user.email "deploy@users.noreply.github.com"
-          git add index.html
-          git diff --cached --quiet || git commit -m "sync: 同步最新下单页"
+          git add index.html qianchen-audio/index.html
+          git diff --cached --quiet || git commit -m "sync: 同步最新下单页（站点根 + /qianchen-audio/）"
           git push || true
       - name: 请求 Pages 构建
         run: |
